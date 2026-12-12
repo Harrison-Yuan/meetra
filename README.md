@@ -57,6 +57,17 @@ npm --prefix ui run dev
 
 `./scripts/cargo-macos.sh` 会补 Swift 兼容库搜索路径；`.cargo/config.toml` 里已经补了 `/usr/lib/swift` 的 rpath，一般 `cargo` 直接跑也可以。
 
+## 官网
+
+`site/` 是产品官网（Vite + React + Tailwind，构建产物是纯静态文件）：
+
+```bash
+cd site
+npm install
+npm run dev      # 本地预览，默认 http://localhost:5190
+npm run build    # 构建到 site/dist，并预渲染静态 HTML 给不执行 JS 的抓取器
+```
+
 ## 平台支持
 
 macOS 是主要目标平台，Windows 目前只做到「能编译、能启动」：
