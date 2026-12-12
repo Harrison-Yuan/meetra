@@ -845,7 +845,7 @@ UI 参考（只参考交互与信息结构）：
 - [x] 重写 `.github/workflows/release.yml`：推 `v*` tag / 手动指定 tag 触发，版本号取 tag，按提交前缀生成更新说明，`hdiutil` 生成 DMG（绕开 Finder AppleScript），可选签名与公证，分平台 `SHA256SUMS-macos.txt`，正式发布而非草稿
 - [x] 新增 `.github/workflows/release-windows.yml`：同一 tag 构建 NSIS 安装包，`SHA256SUMS-windows.txt`，与 macOS 合并到同一个 Release
 - [x] 新增 `.github/release-body.md`：下载、安装、更新说明，应用内「更新要点」解析会跳过 `---` 之后的静态内容
-- 说明：应用内更新仍是「检查 GitHub Releases + 打开下载页」，没有接 Tauri updater 插件，因此流水线不产出 `latest-*.json`；接入插件时再补签名私钥与清单
+- 说明：这一节先只做「检查 GitHub Releases + 打开下载页」；应用内自动更新（Tauri updater 插件 + 签名清单）见后面「应用内自动更新」一节
 - 未验证：`macos-latest` arm64 runner 与 `aarch64` 交叉编译、Windows 构建与 NSIS 安装、Developer ID 签名与公证
 
 ---
@@ -883,6 +883,22 @@ M11a 能换目录，但换得不放心：外置盘拔掉后静默退回临时目
 - [x] 单测：缺失目录不创建、进度按扫描总量、取消后目标目录为空、占用分桶正确、只读目录报 `unwritable`
 - 验证：`cargo test --workspace`（203 项）通过；`ui` 构建通过；用隔离的假 HOME 实跑 `huiyi-cli models --check`，指针指向不存在目录 → 回落默认且没创建该目录，指向只读目录（chmod 500）→ 回落默认，指向可用目录 → 使用该目录
 - 未验证：Windows 的 PowerShell 文件夹对话框（本机是 macOS）；真机点一遍横幅的三个出口与「重启会译」
+
+---
+
+## 应用内自动更新（2026-12-13）
+
+之前只能「检查到新版本 → 打开发布页手动下载」。接上 Tauri updater 后，设置里点一下就能下载、验签、安装并重启。
+
+- [x] 依赖与配置：`tauri-plugin-updater` 注册进 builder，`capabilities` 加 `updater:default`，前端装 `@tauri-apps/plugin-updater`
+- [x] `tauri.conf.json` 的 `plugins.updater`：`pubkey` 用新生成的 minisign 公钥；端点 `latest-{{target}}-{{arch}}.json`
+- [x] 清单按平台分文件（`latest-darwin-aarch64.json`、`latest-windows-x86_64.json`）：查插件源码确认 `target` 是 `darwin`/`windows`、平台键是 `{os}-{arch}`，两条流水线各写各的，不用抢同一份 `latest.json`
+- [x] 私钥只在仓库外：本机 `~/.tauri/meetra.key`（600 权限），公钥进配置；仓库里没有任何私钥内容
+- [x] CI：只有配了 `TAURI_SIGNING_PRIVATE_KEY` 才开 `createUpdaterArtifacts`（没私钥时 Tauri 会直接报错），多行私钥用 heredoc 写进 `GITHUB_ENV`；发布后 `gh release upload --clobber` 传清单，Windows 侧没有 `jq` 改用 PowerShell 生成
+- [x] 界面：「检查更新」→ 有清单出现「立即更新到 x.y.z」，下载有百分比进度，装完调用 `restart_app` 重启；拿不到清单（旧版本发布、网络不通）退回原来的「发现新版本 + 打开发布页」，不会变成死按钮
+- [x] 更新只认签名校验通过的官方发布；失败时明确提示可以改去发布页手动下载
+- 验证：本地带私钥的 debug 构建产出 `Meetra.app.tar.gz`（24.56 MB）与 `.sig`；解析 minisign 结构确认签名内嵌的 key id 与 `plugins.updater.pubkey` 一致；`jq` 生成的清单字段结构正确；`cargo test --workspace` 与 `ui` 构建通过；确认插件源码里 `check()` 返回 `Update | null`、进度事件是 `event.data.chunkLength`
+- 未验证：真实端到端升级（要先发一次带 secret 的 release，再用旧版本点更新）；Windows NSIS 的安装与重启；未 Developer ID 签名 + 未公证时 macOS 替换 `.app` 后 Gatekeeper 的表现
 
 ---
 

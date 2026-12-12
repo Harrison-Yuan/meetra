@@ -19,7 +19,7 @@
 | macOS 集成 | 菜单栏控制、全局右 Option（未授权时 Carbon 组合键兜底）、登录启动、单实例、截图插图、系统通知、会议应用与「谁在用麦克风」检测、麦克风热插拔自动重连、悬浮窗防截屏 |
 | 权限引导 | 首次启动两步：麦克风 / 屏幕录制授权 →（可选）识别模型下载；不下载也能先进入，在实时面板里后台继续下载。辅助功能 / 输入监控、麦克风、屏幕录制、BlackHole 安装的引导都可在设置页直接跳转系统面板 |
 | 设置 | 按「常规 / 纪要 / 设备与权限 / 关于」分类，日常项不再和低频配置混在一页；改动即自动保存（400ms 防抖），不再有保存按钮；数据目录可更换并自动复制现有数据；翻译的开关与语言在实时面板，设置里只留翻译源；云同步与跨设备配对收进「数据与存储」的高级折叠区 |
-| 更新与发布 | 应用内检查 GitHub Releases 最新版本；推 `v*` tag 自动构建 macOS DMG 与 Windows NSIS 安装包，按提交前缀生成更新说明，产出分平台 SHA-256 校验和 |
+| 更新与发布 | 应用内检查更新并直接「立即更新」（minisign 验签后安装重启）；推 `v*` tag 自动构建 macOS DMG 与 Windows NSIS 安装包与签名更新包，按提交前缀生成更新说明，产出分平台 SHA-256 校验和与 `latest-<平台>-<架构>.json` 更新清单 |
 
 数据与旧版互通：会议记录是 `session.json`（camelCase、ISO-8601 UTC 整秒），字段与 Cicada 兼容，可选字段缺省也能读；设置里未识别的字段会原样保留。密钥只存 macOS Keychain。
 
@@ -122,6 +122,25 @@ Windows 上这些能力会明确报「当前平台还不支持」，不再显示
 ```
 
 macOS 会弹窗要求允许「屏幕与系统录音」。开发时通常授权给终端或 IDE，授权后重启终端再试。
+
+## 发布与自动更新
+
+推 `v*` tag 触发 macOS 与 Windows 两条流水线；配好更新私钥后，同一次发布会多出签名更新包（`.app.tar.gz` / `-setup.exe` 的 `.sig`）和分平台更新清单 `latest-darwin-aarch64.json`、`latest-windows-x86_64.json`，「设置 → 关于 → 版本更新」里就能直接升级到新版本。
+
+- 私钥是 minisign 密钥对，公钥写在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`（可以公开），私钥**不进仓库**：本机放在 `~/.tauri/meetra.key`。
+- 需要在仓库 Secrets 里配 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件全文）。没密码的私钥不用再配 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+- 没配私钥时照常出包发布，只是没有更新清单；应用内检查会退回「到发布页手动下载」。
+- 丢了私钥就再也发不出可信的自动更新，只能重新生成密钥并让所有用户手动装一次新版本。
+
+```bash
+# 只在需要换新密钥时执行；公钥要同步到 tauri.conf.json
+./node_modules/.bin/tauri signer generate --ci -w ~/.tauri/meetra.key -p ""
+
+# 本地验证签名产物（不发版）
+TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/meetra.key)" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
+  ./node_modules/.bin/tauri build --debug --bundles app \
+  --config '{"bundle":{"createUpdaterArtifacts":true}}'
+```
 
 ## 目录
 
