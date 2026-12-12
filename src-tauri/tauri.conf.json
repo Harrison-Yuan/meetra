@@ -45,6 +45,14 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA4ODIzNTFDMjY2RjU3ODUKUldTRlYyOG1IRFdDQ0tQM1NSN0dZV2JvV05CcUo0MlZIUU1NRmVzZ01nelRPQnlUMms1QnFOcVcK",
+      "endpoints": [
+        "https://github.com/Harrison-Yuan/Meetra/releases/latest/download/latest-{{target}}-{{arch}}.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "dmg",

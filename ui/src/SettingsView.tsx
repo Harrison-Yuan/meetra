@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { check as checkUpdater } from "@tauri-apps/plugin-updater";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { api } from "./api";
 import { ModelDownloadRow, formatBytes } from "./ModelDownloadRow";
 import type {
@@ -1607,30 +1609,90 @@ function PermissionCard({ platform }: { platform: string }) {
   );
 }
 
+type DownloadProgress = { downloaded: number; total: number };
+
 function UpdateCard({ version }: { version: string | null }) {
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<UpdateCheck | null>(null);
+  // 有签名清单时才拿到这个对象，代表「可以在应用内装」。
+  const [installable, setInstallable] = useState<Update | null>(null);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  const [installing, setInstalling] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const readNotes = async () => {
+    const found = await api.checkUpdates().catch(() => null);
+    setResult(found);
+    return found;
+  };
 
   const check = async () => {
     setChecking(true);
     setError(null);
     setMessage(null);
+    setResult(null);
+    setInstallable(null);
     try {
-      const found = await api.checkUpdates();
-      setResult(found);
-      if (!found.hasUpdate) setMessage(`已是最新版本 ${found.latest}`);
+      const update = await checkUpdater();
+      if (update?.available) {
+        setInstallable(update);
+        const found = await readNotes();
+        if (!found?.notes.length) setMessage(`发现新版本 ${update.version}，可直接更新。`);
+      } else {
+        setMessage(`已是最新版本 ${version ?? ""}`.trim());
+      }
     } catch (reason) {
-      setResult(null);
-      setError(String(reason));
+      // 清单拿不到（老发布没有签名包、网络不通）：退回只读发布说明，仍然提示去发布页下载。
+      const found = await readNotes();
+      if (!found) {
+        setError(String(reason));
+      } else if (found.hasUpdate) {
+        setMessage("发现新版本，但这个版本还不能在应用内更新，请到发布页下载。");
+      } else {
+        setMessage(`已是最新版本 ${found.latest}`);
+      }
     } finally {
       setChecking(false);
     }
   };
 
+  const install = async () => {
+    if (!installable) return;
+    setError(null);
+    setInstalling("正在下载更新…");
+    let total = 0;
+    let downloaded = 0;
+    try {
+      await installable.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          downloaded = 0;
+          setProgress({ downloaded, total });
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          setProgress({ downloaded, total });
+        } else if (event.event === "Finished") {
+          setProgress(null);
+          setInstalling("正在安装，稍后会重启…");
+        }
+      });
+      await api.restartApp();
+    } catch (reason) {
+      setInstalling(null);
+      setProgress(null);
+      setError(`应用内更新没成功，可以到发布页手动下载：${String(reason)}`);
+    }
+  };
+
+  const percent =
+    progress && progress.total > 0
+      ? Math.min(100, (progress.downloaded / progress.total) * 100)
+      : 0;
+  const latest = installable?.version ?? result?.latest;
+
   const openRelease = async () => {
-    if (!result) return;
+    if (!result?.url) return;
     try {
       await api.openReleasePage(result.url);
     } catch (reason) {
@@ -1642,33 +1704,58 @@ function UpdateCard({ version }: { version: string | null }) {
     <>
       <div className="card-head">
         <h2>版本更新</h2>
-        <span className="pill">GitHub Releases</span>
+        <span className="pill">{installable ? "应用内更新" : "GitHub Releases"}</span>
       </div>
       <p className="muted">
         当前版本 {version ?? "—"}
-        。检查只会读取发布说明，不会在后台下载或替换应用。
+        。检查更新只读取发布清单；点「立即更新」才会下载，装完自动重启，不会在后台替换正在运行的应用。
       </p>
       <div className="button-row">
         <button
-          className="primary"
+          className="ghost"
           onClick={() => void check()}
-          disabled={checking}
+          disabled={checking || !!installing}
         >
           {checking ? "正在检查…" : "检查更新"}
         </button>
-        {result?.hasUpdate && (
-          <button className="ghost" onClick={() => void openRelease()}>
+        {installable && (
+          <button
+            className="primary"
+            onClick={() => void install()}
+            disabled={!!installing}
+          >
+            {installing ?? `立即更新到 ${installable.version}`}
+          </button>
+        )}
+        {(result?.hasUpdate || installable) && result?.url && (
+          <button
+            className="ghost"
+            onClick={() => void openRelease()}
+            disabled={!!installing}
+          >
             打开发布页
           </button>
         )}
       </div>
 
-      {result?.hasUpdate && (
+      {progress && progress.total > 0 && (
+        <div className="model-bar">
+          <span className="track">
+            <span className="fill" style={{ width: `${percent}%` }} />
+          </span>
+          <span className="muted">
+            {percent.toFixed(0)}% · {formatBytes(progress.downloaded)} /{" "}
+            {formatBytes(progress.total)}
+          </span>
+        </div>
+      )}
+
+      {latest && (installable || result?.hasUpdate) && (
         <>
           <p className="muted">
-            发现新版本 <strong>{result.latest}</strong>
+            发现新版本 <strong>{latest}</strong>
           </p>
-          {result.notes.length > 0 && (
+          {!!result?.notes.length && (
             <ul className="update-notes">
               {result.notes.map((note) => (
                 <li key={note}>{note}</li>

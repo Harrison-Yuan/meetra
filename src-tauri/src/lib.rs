@@ -3684,6 +3684,8 @@ pub fn run() {
         return;
     }
     tauri::Builder::default()
+        // 应用内更新：清单与签名包都在 GitHub Releases 上，见 tauri.conf.json 的 plugins.updater。
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // 第二次启动（双击托盘里的应用、命令行再跑一次）只唤起已运行的实例。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
