@@ -14,6 +14,7 @@ import type {
   AppInfo,
   AppSettings,
   AudioDevices,
+  DataDirStatus,
   GlossaryTerm,
   LiveNotesPayload,
   MeetingEndedPayload,
@@ -24,6 +25,7 @@ import type {
   MeetingStatus,
   MicPayload,
   MicUser,
+  MigrateProgress,
   ModelFileStatus,
   ModelProgressPayload,
   MeetingNotes,
@@ -230,6 +232,14 @@ export function App() {
   const downloadQueue = useRef<string[]>([]);
   const beginDownload = useRef<(model: string) => void>(() => {});
   const [partials, setPartials] = useState<PartialLine[]>([]);
+  // 换数据目录可能复制几十 GB，进度、结果与错误都放在 App 层，切标签不会丢。
+  const [dataDir, setDataDir] = useState<DataDirStatus | null>(null);
+  const [dataMigration, setDataMigration] = useState<MigrateProgress | null>(
+    null,
+  );
+  const [dataBusy, setDataBusy] = useState<string | null>(null);
+  const [dataNote, setDataNote] = useState<string | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
   const [meetingBusy, setMeetingBusy] = useState(false);
   const [meetingError, setMeetingError] = useState<string | null>(null);
   // 会后结果卡：保存成功才出现；纪要异步生成，notes-ready 到达后原地刷新。
@@ -1315,6 +1325,74 @@ export function App() {
     api.openDataDir().catch((reason) => setError(readError(reason)));
   };
 
+  const refreshDataDir = useCallback(() => {
+    api
+      .dataDirStatus()
+      .then(setDataDir)
+      .catch(() => {});
+  }, []);
+
+  // 启动就查一次：用户选的数据目录访问不到时，横幅要出现在任何页面上。
+  useEffect(() => {
+    refreshDataDir();
+  }, [refreshDataDir]);
+
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | null = null;
+    listen<MigrateProgress>("data-migrate-progress", (event) =>
+      setDataMigration(event.payload),
+    )
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, []);
+
+  /// 换目录或恢复默认；空目录会先把现有数据复制过去，重启后生效。
+  const applyDataDir = async (path: string | null) => {
+    setDataError(null);
+    setDataNote(null);
+    setDataBusy(path ? "正在复制数据…" : "正在恢复默认…");
+    try {
+      setDataNote(await api.setDataDir(path));
+      refreshDataDir();
+    } catch (reason) {
+      setDataError(readError(reason));
+    } finally {
+      setDataBusy(null);
+      setDataMigration(null);
+    }
+  };
+
+  const pickDataDir = async () => {
+    setDataError(null);
+    try {
+      const picked = await api.pickDataFolder();
+      if (picked) await applyDataDir(picked);
+    } catch (reason) {
+      setDataError(readError(reason));
+    }
+  };
+
+  const cancelDataMigration = () => {
+    setDataBusy("正在取消迁移…");
+    api.cancelDataMigration().catch(() => {});
+  };
+
+  const restartApp = async () => {
+    // 设置是 400ms 防抖写的，重启前先把当前改动落盘。
+    if (settings) {
+      await api.saveSettings(settings).catch(() => {});
+    }
+    api.restartApp().catch((reason) => setDataError(readError(reason)));
+  };
+
   const refreshDevices = async () => {
     try {
       const [nextDevices, nextMicInfo] = await Promise.all([
@@ -1654,6 +1732,19 @@ export function App() {
           </div>
         )}
 
+        {dataDir?.issue && (
+          <div className="banner warn global">
+            <span>
+              {dataDir.issue.kind === "missing"
+                ? `数据目录「${dataDir.issue.requested}」现在访问不到，已先用默认目录；记录还在那个目录里，没被删。`
+                : `数据目录「${dataDir.issue.requested}」写不进去（${dataDir.issue.reason}），已先用默认目录。`}
+            </span>
+            <button onClick={() => void restartApp()}>插好了，重启重试</button>
+            <button onClick={() => void applyDataDir(null)}>改用默认目录</button>
+            <button onClick={() => void pickDataDir()}>选别的目录</button>
+          </div>
+        )}
+
         {settings &&
           modelStates.length > 0 &&
           !modelStates.some(
@@ -1799,6 +1890,15 @@ export function App() {
             onFetchModels={() => void fetchModels()}
             saveState={saveState}
             onOpenDataDir={openDataDir}
+            dataDir={dataDir}
+            dataBusy={dataBusy}
+            dataMigration={dataMigration}
+            dataNote={dataNote}
+            dataError={dataError}
+            onPickDataDir={() => void pickDataDir()}
+            onApplyDataDir={(path) => void applyDataDir(path)}
+            onCancelDataMigration={cancelDataMigration}
+            onRestartApp={() => void restartApp()}
             onToggleMic={() => void toggleMic()}
             onToggleSystemAudio={() => void toggleSystemAudio()}
             onNewProvider={newProviderFromDefault}

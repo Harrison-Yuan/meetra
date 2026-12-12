@@ -60,6 +60,8 @@ pub struct AppState {
     pub import_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// 正在下载的识别模型；取消时置位。
     pub model_download: Mutex<Option<Arc<AtomicBool>>>,
+    /// 正在进行的迁移；复制几十 GB 录音时用户要能停下来。
+    pub data_migrate: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 /// 一次同步的状态快照。
@@ -86,13 +88,23 @@ impl AppState {
     fn new() -> Self {
         let paths = paths().clone();
         if let Err(error) = paths.ensure() {
-            eprintln!("无法创建数据目录：{error}");
+            // 连回落目录都建不起来（磁盘满、主目录不可写）一定要让用户看到，
+            // 否则会议记录会静默写进临时目录，重启就没了。
+            huiyi_core::paths::record_data_root_issue(huiyi_core::paths::DataRootIssue::Unwritable {
+                requested: paths.roaming.display().to_string(),
+                reason: error.to_string(),
+            });
+            huiyi_core::log::debug(format!("app: 数据目录不可用 ({error})"));
         }
         let settings = AppSettings::load(&paths.settings_file());
         let store = match SessionStore::open(paths.sessions()) {
             Ok(store) => store,
             Err(error) => {
                 huiyi_core::log::debug(format!("store: 打开失败 ({error})"));
+                huiyi_core::paths::record_data_root_issue(huiyi_core::paths::DataRootIssue::Unwritable {
+                    requested: paths.sessions().display().to_string(),
+                    reason: error.to_string(),
+                });
                 SessionStore::open(std::env::temp_dir().join("huiyi-rust-sessions"))
                     .expect("无法创建临时会议目录")
             }
@@ -127,6 +139,7 @@ impl AppState {
             sync_status: Mutex::new(sync_status),
             import_cancel: Mutex::new(None),
             model_download: Mutex::new(None),
+            data_migrate: Mutex::new(None),
         }
     }
 }
@@ -1606,6 +1619,9 @@ struct DataDirStatus {
     configured: String,
     default: String,
     custom: bool,
+    /// 用户选的目录这次用不了；界面据此解释记录为什么看起来空了。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<huiyi_core::paths::DataRootIssue>,
 }
 
 #[tauri::command]
@@ -1617,6 +1633,7 @@ fn data_dir_status() -> DataDirStatus {
         configured: configured.display().to_string(),
         default: huiyi_core::paths::default_data_root().display().to_string(),
         custom: huiyi_core::paths::configured_data_root().is_some(),
+        issue: huiyi_core::paths::data_root_issue(),
     }
 }
 
@@ -1642,13 +1659,38 @@ fn pick_data_folder() -> Result<Option<String>, String> {
             Some(path.to_string())
         })
     }
-    #[cfg(not(target_os = "macos"))]
-    Err("当前平台还不能在应用内选择数据目录".into())
+    // Windows 没有 osascript，用 .NET 的文件夹对话框；不想依赖额外插件。
+    #[cfg(target_os = "windows")]
+    {
+        let script = "$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Windows.Forms;"
+            .to_string()
+            + "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+            + "$d.Description='选择会译的数据目录';$d.ShowNewFolderButton=$true;"
+            + "if($d.ShowDialog() -eq 'OK'){$d.SelectedPath}";
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .output()
+            .map_err(|error| format!("无法打开文件夹对话框：{error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "无法打开文件夹对话框：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if path.is_empty() { None } else { Some(path) })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Err("当前平台请把目录路径填到下面的输入框里".into())
 }
 
 /// 切换数据目录：空目录先迁移，已有会译数据的目录直接切换；重启后生效。
 #[tauri::command(async)]
-fn set_data_dir(path: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+fn set_data_dir(
+    app: AppHandle,
+    path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     // 会议或模型下载进行中改目录，容易让一半数据留在旧位置。
     if state
         .meeting
@@ -1665,6 +1707,14 @@ fn set_data_dir(path: Option<String>, state: State<'_, AppState>) -> Result<Stri
         .unwrap_or(false)
     {
         return Err("模型下载完成后再更改数据目录".into());
+    }
+    if state
+        .data_migrate
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+    {
+        return Err("上一次迁移还在进行中".into());
     }
 
     let current = paths().roaming.clone();
@@ -1689,12 +1739,67 @@ fn set_data_dir(path: Option<String>, state: State<'_, AppState>) -> Result<Stri
         return Err("请选择空文件夹，或一个已有的会译数据目录".into());
     }
 
-    let bytes = huiyi_core::paths::migrate_data(&current, &target)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = state.data_migrate.lock() {
+        *slot = Some(Arc::clone(&cancel));
+    }
+    let handle = app.clone();
+    let result = huiyi_core::paths::migrate_data_with_progress(
+        &current,
+        &target,
+        &mut |copied, total| {
+            let _ = handle.emit(
+                "data-migrate-progress",
+                MigrateProgressPayload { copied, total },
+            );
+        },
+        &cancel,
+    );
+    if let Ok(mut slot) = state.data_migrate.lock() {
+        *slot = None;
+    }
+    let bytes = result?;
     huiyi_core::paths::set_configured_data_root(Some(&target))?;
     Ok(format!(
         "已复制约 {:.0} MB 到新目录；重启会译后生效，旧目录会保留",
         bytes as f64 / 1_000_000.0
     ))
+}
+
+/// 迁移进度；总量是复制前扫出来的，日志不计入。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrateProgressPayload {
+    copied: u64,
+    total: u64,
+}
+
+/// 取消正在进行的迁移；下一个文件检查点停下，并清掉已经复制过去的内容。
+#[tauri::command]
+fn cancel_data_migration(state: State<'_, AppState>) {
+    if let Ok(slot) = state.data_migrate.lock() {
+        if let Some(flag) = slot.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 数据目录按用途的占用。录音可能几十 GB，放到命令线程去扫。
+#[tauri::command(async)]
+fn data_dir_usage(state: State<'_, AppState>) -> huiyi_core::paths::DataUsage {
+    huiyi_core::paths::measure_usage(&state.paths.roaming)
+}
+
+/// 立刻重启会译，让新数据目录生效；先把设置落盘，别丢掉防抖里的改动。
+#[tauri::command]
+fn restart_app(app: AppHandle, state: State<'_, AppState>) {
+    if let Ok(settings) = state.settings.lock() {
+        let file = state.paths.settings_file();
+        if let Err(error) = settings.save(&file) {
+            huiyi_core::log::debug(format!("app: 重启前保存设置失败 ({error})"));
+        }
+    }
+    app.restart();
 }
 
 /// 目录里除了 Finder 的 `.DS_Store` 之外还有没有别的东西。
@@ -3666,6 +3771,9 @@ pub fn run() {
             data_dir_status,
             pick_data_folder,
             set_data_dir,
+            cancel_data_migration,
+            data_dir_usage,
+            restart_app,
             model_status,
             download_model,
             cancel_model_download,

@@ -2,17 +2,19 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
-import { ModelDownloadRow } from "./ModelDownloadRow";
+import { ModelDownloadRow, formatBytes } from "./ModelDownloadRow";
 import type {
   AiProvider,
   AppInfo,
   AppSettings,
   AudioDevices,
   DataDirStatus,
+  DataUsage,
   GlossaryTerm,
   HotkeyStatus,
   MediaPermissionStatus,
   MicUsage,
+  MigrateProgress,
   ModelFileStatus,
   ModelProgressPayload,
   NoteTemplate,
@@ -66,6 +68,16 @@ interface Props {
   /** 自动保存状态：改动即保存，不再有保存按钮。 */
   saveState: "idle" | "saving" | "saved";
   onOpenDataDir: () => void;
+  /** 数据目录的状态与迁移都在 App 层，切标签也不会打断复制。 */
+  dataDir: DataDirStatus | null;
+  dataBusy: string | null;
+  dataMigration: MigrateProgress | null;
+  dataNote: string | null;
+  dataError: string | null;
+  onPickDataDir: () => void;
+  onApplyDataDir: (path: string | null) => void;
+  onCancelDataMigration: () => void;
+  onRestartApp: () => void;
   onToggleMic: () => void;
   onToggleSystemAudio: () => void;
   onNewProvider: () => void;
@@ -271,7 +283,7 @@ export function SettingsView(props: Props) {
           <SubtitleCard settings={settings} onChange={props.onChange} />
         )}
 
-        {tab === "general" && <StorageCard />}
+        {tab === "general" && <StorageCard {...props} />}
 
         {tab === "devices" && (
           <HotkeyCard platform={props.info?.platform ?? ""} />
@@ -2386,61 +2398,35 @@ function LocalModelsCard({
   );
 }
 
-/// 数据目录：默认在系统位置，也可以搬到别的磁盘；重启后生效。
-function StorageCard() {
-  const [status, setStatus] = useState<DataDirStatus | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const refresh = () => {
-    api
-      .dataDirStatus()
-      .then(setStatus)
-      .catch((reason) => setError(String(reason)));
-  };
+/// 数据目录：默认在系统位置，也可以搬到别的磁盘；迁移有进度，改完可立刻重启。
+function StorageCard(props: Props) {
+  const [usage, setUsage] = useState<DataUsage | null>(null);
+  const [manual, setManual] = useState("");
+  const status = props.dataDir;
+  const busy = props.dataBusy;
+  const migration = props.dataMigration;
+  // 目录不可用时「configured != current」是回落造成的，不是等着重启生效的改动。
+  const pending =
+    !!status && !status.issue && status.configured !== status.current;
 
   useEffect(() => {
-    void refresh();
+    api
+      .dataDirUsage()
+      .then(setUsage)
+      .catch(() => {});
   }, []);
 
-  const choose = async () => {
-    setError(null);
-    setNote(null);
-    let picked: string | null = null;
-    try {
-      picked = await api.pickDataFolder();
-    } catch (reason) {
-      setError(String(reason));
-      return;
-    }
-    if (!picked) return;
-    setBusy("正在复制数据…");
-    try {
-      setNote(await api.setDataDir(picked));
-      await refresh();
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      setBusy(null);
-    }
+  const applyManual = () => {
+    const path = manual.trim();
+    if (!path) return;
+    props.onApplyDataDir(path);
+    setManual("");
   };
 
-  const reset = async () => {
-    setError(null);
-    setNote(null);
-    setBusy("正在恢复默认…");
-    try {
-      setNote(await api.setDataDir(null));
-      await refresh();
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const pending = status && status.configured !== status.current;
+  const percent =
+    migration && migration.total > 0
+      ? Math.min(100, (migration.copied / migration.total) * 100)
+      : 0;
 
   return (
     <section className="card">
@@ -2462,24 +2448,95 @@ function StorageCard() {
           <span className="mono">{status?.configured}</span>
         </div>
       )}
+      {status?.issue && (
+        <p className="error-text">
+          {status.issue.kind === "missing"
+            ? `选过的目录「${status.issue.requested}」现在访问不到，本次先用默认目录；数据没丢，插好磁盘重启即可接着用。`
+            : `选过的目录「${status.issue.requested}」写不进去（${status.issue.reason}），本次先用默认目录。`}
+        </p>
+      )}
+
+      {usage && (
+        <div className="status-rows">
+          <div className="status-row">
+            <span>会议记录</span>
+            <span className="mono">{formatBytes(usage.sessions)}</span>
+          </div>
+          <div className="status-row">
+            <span>识别模型</span>
+            <span className="mono">{formatBytes(usage.models)}</span>
+          </div>
+          <div className="status-row">
+            <span>录音</span>
+            <span className="mono">{formatBytes(usage.recordings)}</span>
+          </div>
+          <div className="status-row">
+            <span>日志与其它</span>
+            <span className="mono">
+              {formatBytes(usage.logs + usage.other + usage.settings)}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {migration && (
+        <div className="model-bar">
+          <span className="track">
+            <span className="fill" style={{ width: `${percent}%` }} />
+          </span>
+          <span className="muted">
+            正在复制 {percent.toFixed(0)}% · {formatBytes(migration.copied)} /{" "}
+            {formatBytes(migration.total)}
+          </span>
+        </div>
+      )}
 
       <div className="button-row">
-        <button className="ghost" disabled={!!busy} onClick={() => void choose()}>
+        <button className="ghost" disabled={!!busy} onClick={props.onPickDataDir}>
           {busy ?? "更改目录…"}
         </button>
-        {status?.custom && (
-          <button className="ghost" disabled={!!busy} onClick={() => void reset()}>
+        {busy && (
+          <button className="ghost" onClick={props.onCancelDataMigration}>
+            取消
+          </button>
+        )}
+        {status?.custom && !busy && (
+          <button className="ghost" onClick={() => props.onApplyDataDir(null)}>
             恢复默认
           </button>
         )}
+        {pending && (
+          <button className="ghost" onClick={props.onRestartApp}>
+            重启会译
+          </button>
+        )}
+        <button className="ghost" onClick={props.onOpenDataDir}>
+          打开目录
+        </button>
       </div>
 
+      <Field label="或直接填目录路径（网络盘、对话框里不好点的目录）">
+        <input
+          value={manual}
+          placeholder="/Volumes/USB/MeetraData"
+          disabled={!!busy}
+          onChange={(event) => setManual(event.target.value)}
+        />
+      </Field>
+      <button
+        className="ghost small"
+        disabled={!manual.trim() || !!busy}
+        onClick={applyManual}
+      >
+        使用这个目录
+      </button>
+
       <p className="hint">
-        选择空文件夹或已有的会译数据目录；改完需要重启会译才生效。API Key
-        存在系统钥匙串里，不受影响。
+        只能选空文件夹，或一个已有的会译数据目录；复制完需要重启才生效，可以先点上面的「重启会译」。API
+        Key 存在系统钥匙串里，不受影响。
       </p>
-      {note && <p className="hint">{note}</p>}
-      {error && <p className="error-text">{error}</p>}
+      {props.dataNote && <p className="hint">{props.dataNote}</p>}
+      {props.dataError && <p className="error-text">{props.dataError}</p>}
 
       {/* 普通用户不会配 WebDAV / S3，默认收起；需要的人点开就有完整能力。 */}
       <details className="advanced">

@@ -22,6 +22,29 @@ export interface DataDirStatus {
   configured: string;
   default: string;
   custom: boolean;
+  /** 用户选的目录这次用不了，已经退回默认目录；界面要解释记录为什么看着空了。 */
+  issue?: DataDirIssue;
+}
+
+export type DataDirIssue =
+  | { kind: "missing"; requested: string }
+  | { kind: "unwritable"; requested: string; reason: string };
+
+/** 数据目录按用途的占用（字节）。 */
+export interface DataUsage {
+  settings: number;
+  sessions: number;
+  models: number;
+  recordings: number;
+  logs: number;
+  other: number;
+  total: number;
+}
+
+/** 迁移进度：总量是复制前扫出来的，日志不计入。 */
+export interface MigrateProgress {
+  copied: number;
+  total: number;
 }
 
 export interface AiProvider {

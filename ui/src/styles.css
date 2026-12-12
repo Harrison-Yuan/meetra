@@ -927,6 +927,18 @@ select:focus {
   transition: width 0.3s linear;
 }
 
+/* 数据目录按用途的占用：四行小账本，比塞进一句提示好读。 */
+.status-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.55);
+  border: 1px solid rgba(31, 35, 41, 0.07);
+}
+
 .button-row {
   display: flex;
   flex-wrap: wrap;
