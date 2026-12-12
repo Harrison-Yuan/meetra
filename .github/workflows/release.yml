@@ -38,6 +38,11 @@ jobs:
       NOTARY_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
+      # 应用内更新用的 minisign 私钥（公钥写在 tauri.conf.json 的 plugins.updater.pubkey）。
+      # 没有这个 secret 时照常出包，只是不发签名包与更新清单，应用内更新会退回发布页下载。
+      UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      UPDATER_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -100,10 +105,18 @@ jobs:
           cat "$NOTES"
 
       # 版本号取 tag；前端由下面的步骤单独构建，避免依赖 beforeBuildCommand 的相对路径。
+      # 有更新私钥时才要签名产物，否则 Tauri 会因为找不到私钥直接报错。
       - name: Prepare CI config
         run: |
-          printf '{"version":"%s","build":{"beforeBuildCommand":""}}' \
-            "${{ steps.version.outputs.value }}" > "$RUNNER_TEMP/tauri.ci.conf.json"
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.value }}"
+          if [ -n "$UPDATER_KEY" ]; then
+            UPDATER='"bundle":{"createUpdaterArtifacts":true},'
+          else
+            UPDATER=""
+          fi
+          printf '{%s"version":"%s","build":{"beforeBuildCommand":""}}' \
+            "$UPDATER" "$VERSION" > "$RUNNER_TEMP/tauri.ci.conf.json"
           cat "$RUNNER_TEMP/tauri.ci.conf.json"
 
       - name: Setup Node
@@ -129,6 +142,7 @@ jobs:
 
       # 有证书才把 APPLE_* 交给 Tauri（它自己会导入钥匙串并签名 + 公证）；
       # 没有证书时显式关闭签名探测，产物是 ad-hoc 签名版本。
+      # 更新私钥同理：配了才导出，多行私钥用 heredoc 写进 GITHUB_ENV。
       - name: Configure signing
         run: |
           if [ -n "$SIGN_CERT" ]; then
@@ -146,6 +160,18 @@ jobs:
           else
             echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
             echo "SIGNING_ENABLED=false" >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "$UPDATER_KEY" ]; then
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY<<__KEY__"
+              echo "$UPDATER_KEY"
+              echo "__KEY__"
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$UPDATER_KEY_PASSWORD"
+              echo "UPDATER_ENABLED=true"
+            } >> "$GITHUB_ENV"
+          else
+            echo "UPDATER_ENABLED=false" >> "$GITHUB_ENV"
           fi
 
       - name: Install dependencies
@@ -230,8 +256,33 @@ jobs:
           name: Meetra ${{ env.TAG }}
           draft: false
           prerelease: false
-          # 正文 = 自动生成的更新内容 + 共用的下载/安装说明
+          # 正文 = 自动生成的更新内容 + 共用的下载与安装说明
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             target/aarch64-apple-darwin/release/bundle/dmg/SHA256SUMS-macos.txt
+            target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
+
+      # 更新清单单独传：文件名带平台与架构，界面端点用 {{target}}/{{arch}} 占位，
+      # 两个平台的 workflow 各写各的，不用抢着改同一份 latest.json。
+      - name: Publish update manifest
+        if: env.UPDATER_ENABLED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.value }}"
+          DIR="target/aarch64-apple-darwin/release/bundle/macos"
+          TARBALL="$(ls "$DIR"/*.app.tar.gz | head -1)"
+          test -f "${TARBALL}.sig" || { echo "::error title=missing sig::找不到 ${TARBALL}.sig"; exit 1; }
+          MANIFEST="$RUNNER_TEMP/latest-darwin-aarch64.json"
+          jq -n \
+            --arg version "$VERSION" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${TARBALL##*/}" \
+            --arg signature "$(cat "${TARBALL}.sig")" \
+            '{version: $version, date: $date, notes: "Meetra v\($version)", platforms: {"darwin-aarch64": {url: $url, signature: $signature}}}' \
+            > "$MANIFEST"
+          cat "$MANIFEST"
+          gh release upload "$TAG" "$MANIFEST" --clobber

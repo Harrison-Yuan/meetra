@@ -25,6 +25,9 @@ jobs:
     timeout-minutes: 60
     env:
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      # 与 macOS 用同一把更新私钥；没配就照常出包，只是不发签名与更新清单。
+      UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      UPDATER_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
     steps:
       - name: Checkout
@@ -116,12 +119,36 @@ jobs:
         run: npm --prefix ui run build
 
       # 版本号取 tag；前端已单独构建，跳过 beforeBuildCommand。
+      # 有更新私钥时才要签名产物，否则 Tauri 找不到私钥会直接报错。
       - name: Prepare CI config
         shell: bash
         run: |
-          printf '{"version":"%s","build":{"beforeBuildCommand":""}}' \
-            "${{ steps.version.outputs.value }}" > "$RUNNER_TEMP/tauri.ci.conf.json"
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.value }}"
+          if [ -n "$UPDATER_KEY" ]; then
+            UPDATER='"bundle":{"createUpdaterArtifacts":true},'
+          else
+            UPDATER=""
+          fi
+          printf '{%s"version":"%s","build":{"beforeBuildCommand":""}}' \
+            "$UPDATER" "$VERSION" > "$RUNNER_TEMP/tauri.ci.conf.json"
           cat "$RUNNER_TEMP/tauri.ci.conf.json"
+
+      # 多行私钥用 heredoc 导出；没配 secret 时显式关掉清单步骤。
+      - name: Configure updater key
+        shell: bash
+        run: |
+          if [ -n "$UPDATER_KEY" ]; then
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY<<__KEY__"
+              echo "$UPDATER_KEY"
+              echo "__KEY__"
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$UPDATER_KEY_PASSWORD"
+              echo "UPDATER_ENABLED=true"
+            } >> "$GITHUB_ENV"
+          else
+            echo "UPDATER_ENABLED=false" >> "$GITHUB_ENV"
+          fi
 
       # 失败时把日志尾部写进 Job Summary，并把第一条错误作为注解暴露出来。
       - name: Build NSIS
@@ -171,8 +198,38 @@ jobs:
           prerelease: false
           allow_updates: true
           fail_on_unmatched_files: true
-          # 正文 = 自动生成的更新内容 + 共用的下载/安装说明
+          # 正文 = 自动生成的更新内容 + 共用的下载与安装说明
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             target/x86_64-pc-windows-msvc/release/bundle/nsis/SHA256SUMS-windows.txt
+
+      # Windows 侧 jq 不一定有，清单用 PowerShell 生成；文件名与端点的 {{target}}/{{arch}} 对齐。
+      - name: Publish update manifest
+        if: env.UPDATER_ENABLED == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $dir = "target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $pkg = Get-ChildItem -Path $dir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $pkg) { throw "未找到 NSIS 安装包" }
+          $sigPath = "$($pkg.FullName).sig"
+          if (-not (Test-Path $sigPath)) { throw "未找到签名文件 $sigPath" }
+          $version = "${{ steps.version.outputs.value }}"
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+          $manifest = [ordered]@{
+            version   = $version
+            date      = $date
+            notes     = "Meetra v$version"
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url       = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG/$($pkg.Name)"
+                signature = (Get-Content $sigPath -Raw).Trim()
+              }
+            }
+          }
+          $out = Join-Path $env:RUNNER_TEMP "latest-windows-x86_64.json"
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $out -Encoding ascii
+          Get-Content $out
+          gh release upload $env:TAG $out --clobber
