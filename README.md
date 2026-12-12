@@ -113,7 +113,7 @@ Windows 上这些能力会明确报「当前平台还不支持」，不再显示
 `scripts/cargo-macos.sh` 只是补上 ScreenCaptureKit Swift 桥接库需要的兼容库搜索路径；装有完整 Xcode 的机器也可以直接 `cargo`。
 
 首次运行会创建 `~/Library/Application Support/HuiYi`；设置可用 `HUIYI_DATA` 指向其他目录。
-也可以在「设置 → 数据与存储」里更换数据目录：选空文件夹会把现有数据复制过去（旧目录保留），重启后生效；位置记在 `~/Library/Application Support/Meetra/location.json`（Windows 在 `%APPDATA%\Meetra`），密钥仍在系统钥匙串、不随目录迁移。
+也可以在「设置 → 常规 → 数据与存储」里更换数据目录：选空文件夹（Windows 用系统文件夹对话框，也可以直接填网络盘路径）会把现有数据复制过去，复制中有进度、可以取消，旧目录保留；点「重启会译」立即生效。位置记在 `~/Library/Application Support/Meetra/location.json`（Windows 在 `%APPDATA%\Meetra`），密钥仍在系统钥匙串、不随目录迁移。外置盘没插或目录写不进去时，会译会退回默认目录并在顶部提示，不会把数据写进临时目录。
 
 不打开窗口，快速检查系统声音权限与电平：
 
